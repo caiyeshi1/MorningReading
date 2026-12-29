@@ -66,6 +66,7 @@ export class LibraryStore {
   private downloadDir: string = DOWNLOAD_DIR_PATH;
   private downloadUri: string = '';
   private loaded: boolean = false;
+  private importQueue: Promise<number> = Promise.resolve(0);
 
   async init(ctx: common.UIAbilityContext): Promise<void> {
     if (this.loaded) {
@@ -351,46 +352,59 @@ export class LibraryStore {
   }
 
   /** 从文件选择器返回的 uri 导入音频，返回成功数量 */
-  async importUris(uris: string[]): Promise<number> {
+  importUris(uris: string[]): Promise<number> {
+    // 串行处理各批次，避免复制期间再次导入同名音频。
+    const batch: Promise<number> = this.importQueue.then(() => this.importBatch(uris));
+    this.importQueue = batch.catch(() => 0);
+    return batch;
+  }
+
+  private async importBatch(uris: string[]): Promise<number> {
     const ctx = this.ctx;
     if (ctx === null || uris.length === 0) {
       return 0;
     }
     const dir: string = ctx.filesDir + '/audio';
-    if (!fs.accessSync(dir)) {
-      fs.mkdirSync(dir);
+    if (!(await fs.access(dir))) {
+      await fs.mkdir(dir);
     }
-    let count: number = 0;
+    const imported: Track[] = [];
+    const titles: Set<string> = new Set<string>();
     for (let i = 0; i < uris.length; i++) {
       const uri: string = uris[i];
       const title: string = LibraryStore.titleOf(uri);
-      if (this.hasTitle(title)) {
+      if (titles.has(title) || this.hasTitle(title)) {
         continue;
       }
       try {
         const id: string = 't' + Date.now().toString() + '_' + i.toString();
         const dest: string = dir + '/' + id + LibraryStore.extOf(uri);
-        const src: fs.File = fs.openSync(uri, fs.OpenMode.READ_ONLY);
-        fs.copyFileSync(src.fd, dest);
-        fs.closeSync(src);
-        this.tracks.push({
+        const src: fs.File = await fs.open(uri, fs.OpenMode.READ_ONLY);
+        try {
+          await fs.copyFile(src.fd, dest);
+        } finally {
+          await fs.close(src);
+        }
+        const track: Track = {
           id: id,
           title: title,
           path: dest,
           groupId: DEFAULT_GROUP_ID,
           duration: 0
-        });
-        count++;
+        };
+        imported.push(track);
+        titles.add(title);
       } catch (e) {
         const err = e as BusinessError;
         hilog.error(DOMAIN, TAG, 'import failed %{public}s', err.message);
       }
     }
-    if (count > 0) {
+    if (imported.length > 0) {
+      this.tracks = this.tracks.concat(imported);
       this.persist();
       this.bump();
     }
-    return count;
+    return imported.length;
   }
 
   private hasTitle(title: string): boolean {

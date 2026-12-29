@@ -92,7 +92,10 @@ export struct SettingsPanel {
       if (result.photoUris.length === 0) {
         return;
       }
-      const ok: boolean = await BackgroundStore.get().setFromUri(result.photoUris[0]);
+      const ok: boolean | undefined = await BackgroundStore.get().setFromUri(result.photoUris[0]);
+      if (ok === undefined) {
+        return;
+      }
       promptAction.showToast({ message: ok ? '背景已更新' : '设置背景失败，请重试', systemMaterial: immersiveToast() });
     } catch (e) {
       const err = e as BusinessError;

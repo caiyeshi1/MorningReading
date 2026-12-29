@@ -28,6 +28,7 @@ export class BackgroundStore {
   private ctx: common.UIAbilityContext | null = null;
   private version: number = 0;
   private loaded: boolean = false;
+  private requestId: number = 0;
 
   async init(ctx: common.UIAbilityContext): Promise<void> {
     if (this.loaded) {
@@ -49,20 +50,31 @@ export class BackgroundStore {
   }
 
   /** 把用户选择的图片复制到沙箱并设为背景 */
-  async setFromUri(uri: string): Promise<boolean> {
+  async setFromUri(uri: string): Promise<boolean | undefined> {
     const ctx = this.ctx;
     if (ctx === null || uri.length === 0) {
       return false;
     }
     const dir: string = ctx.filesDir + '/bg';
+    const request: number = ++this.requestId;
+    const temp: string = dir + '/pending_' + request.toString();
     try {
-      if (!fs.accessSync(dir)) {
-        fs.mkdirSync(dir);
+      if (!(await fs.access(dir))) {
+        await fs.mkdir(dir, true);
       }
       const dest: string = dir + '/background' + BackgroundStore.extOf(uri);
-      const src: fs.File = fs.openSync(uri, fs.OpenMode.READ_ONLY);
-      fs.copyFileSync(src.fd, dest);
-      fs.closeSync(src);
+      const src: fs.File = await fs.open(uri, fs.OpenMode.READ_ONLY);
+      try {
+        await fs.copyFile(src.fd, temp);
+      } finally {
+        await fs.close(src);
+      }
+      // 检查和替换之间不让出执行权，避免覆盖后来选择或恢复的背景。
+      if (request !== this.requestId) {
+        await fs.unlink(temp);
+        return undefined;
+      }
+      fs.renameSync(temp, dest);
       if (this.path.length > 0 && this.path !== dest) {
         try {
           fs.unlinkSync(this.path);
@@ -76,12 +88,20 @@ export class BackgroundStore {
       return true;
     } catch (e) {
       const err = e as BusinessError;
+      try {
+        if (await fs.access(temp)) {
+          await fs.unlink(temp);
+        }
+      } catch (cleanupError) {
+        hilog.warn(DOMAIN, TAG, 'remove temporary background failed');
+      }
       hilog.error(DOMAIN, TAG, 'set background failed %{public}s', err.message);
-      return false;
+      return request === this.requestId ? false : undefined;
     }
   }
 
   clear(): void {
+    this.requestId++;
     this.path = '';
     this.persist();
     this.bump();
